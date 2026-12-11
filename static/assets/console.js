@@ -302,18 +302,13 @@ createApp({
           <div v-if="!visibleQuarantine.length" class="empty">隔离廊是空的。</div>
         </div>
         <div class="dock-col">
-          <h2>链路相位条</h2>
+          <h2>链路窗</h2>
           <table>
-            <thead><tr><th>对端</th><th>相位</th><th>归属工牌</th><th>归属</th><th>待收</th><th>积压</th></tr></thead>
+            <thead><tr><th>对端</th><th>相位</th><th>待收</th><th>积压</th></tr></thead>
             <tbody>
-              <tr v-for="row in links" :key="row.common_addr" :class="{conflict: row.denied_badges}">
+              <tr v-for="row in links" :key="row.common_addr">
                 <td>{{ row.peer_name }}</td>
                 <td>{{ row.phase }}</td>
-                <td>{{ row.holder_badge || '—' }}</td>
-                <td :class="row.holder_state === '独占' ? 'ok' : 'muted'">
-                  {{ row.holder_state || '空闲' }}
-                  <span v-if="row.denied_badges" class="bad"> · 拒 {{ row.denied_badges }}</span>
-                </td>
                 <td>{{ row.expected_ns }}</td>
                 <td>{{ row.unacked }}</td>
               </tr>

@@ -23,7 +23,7 @@ TEXT = {
     "SEQ_GAP": "发送序列号不在接收窗口",
     "SEQ_DUP": "发送序列号重复",
     "BACKLOG": "未确认I帧超过窗口k",
-    "DUAL_MASTER": "同一公共地址只认一个主站",
+    "DUAL_MASTER": "另一工牌仍占用未确认窗口",
     "LINK_STOPPED": "链路停传期间收到I帧",
 }
 
