@@ -127,3 +127,6 @@ th { color: var(--muted); font-weight: 500; position: sticky; top: 36px; backgro
 }
 .hex { font-family: Consolas, monospace; word-break: break-all; color: var(--mint); }
 .empty { color: var(--muted); padding: 12px; }
+
+tr.conflict td { background: rgba(224, 122, 106, 0.10); }
+.pill.bad { color: var(--danger); border-color: var(--danger); }

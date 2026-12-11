@@ -133,6 +133,98 @@ def test_yard_inbox_and_no_cut_route(client, auth):
     assert all("/cut" not in path for path in spec["paths"])
 
 
+def _login(client, badge):
+    response = client.post("/api/gate/login", json={"badge": badge, "pin": badge})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['token']}"}
+
+
+def _ingest(client, headers, batch_no, hex_body):
+    response = client.post(
+        "/api/stream/ingest",
+        headers=headers,
+        json={"batch_no": batch_no, "hex_body": hex_body, "note": "公共地址11"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_dual_master_second_master_is_rejected(client):
+    """甲口径：争用窗口内遥测册最多一条正式记录，败选一路留拒写记录。"""
+    first = _login(client, "grid01")
+    second = _login(client, "grid02")
+    won = _ingest(client, first, "PG-DUAL-07-A", spi_hex(0))
+    assert won["ledger_rows"] == 1 and won["quarantine_rows"] == 0
+
+    lost = _ingest(client, second, "PG-DUAL-07-B", spi_hex(1))
+    assert lost["ledger_rows"] == 0
+    assert lost["quarantine_rows"] == 1
+    assert lost["frames"][0]["reason_code"] == "DUAL_MASTER"
+
+    ledger = client.get("/api/ledger/telemetry", headers=first).json()["rows"]
+    dual = [row for row in ledger if row["common_addr"] == 11]
+    assert len(dual) == 1 and dual[0]["batch_no"] == "PG-DUAL-07-A"
+    quarantine = client.get("/api/ledger/quarantine", headers=first).json()["rows"]
+    assert any(row["batch_no"] == "PG-DUAL-07-B" and row["reason_code"] == "DUAL_MASTER" for row in quarantine)
+
+    board = [row for row in client.get("/api/ledger/link-board", headers=first).json()["rows"] if row["common_addr"] == 11]
+    assert len(board) == 1
+    assert board[0]["holder_badge"] == "grid01"
+    assert board[0]["holder_state"] == "独占"
+    assert "grid02" in board[0]["denied_badges"]
+
+
+def test_dual_master_ownership_survives_ack_and_blocks_phase_theft(client):
+    """确认窗清空后仍不能换主站；败选主站的 S/STOPDT 不改归属、不改相位。"""
+    first = _login(client, "grid01")
+    second = _login(client, "grid02")
+    _ingest(client, first, "PG-OWN-1", spi_hex(0))
+    _ingest(client, first, "PG-OWN-ACK", encode_s(1).hex())
+    blocked = _ingest(client, first, "PG-OWN-2", spi_hex(1))
+    assert blocked["ledger_rows"] == 1
+
+    stolen_s = _ingest(client, second, "PG-OWN-S", encode_s(2).hex())
+    assert stolen_s["frames"][0]["reason_code"] == "DUAL_MASTER"
+    stolen_u = _ingest(client, second, "PG-OWN-STOP", encode_u(0x13).hex())
+    assert stolen_u["frames"][0]["reason_code"] == "DUAL_MASTER"
+
+    board = [row for row in client.get("/api/ledger/link-board", headers=first).json()["rows"] if row["common_addr"] == 11][0]
+    assert board["holder_badge"] == "grid01"
+    assert board["phase"] == "传输中"
+
+
+def test_dual_master_concurrent_burst_keeps_single_formal_row(client):
+    import threading
+
+    holders = [_login(client, "grid01"), _login(client, "grid02")]
+    results: list[dict] = []
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+
+    def fire(headers, batch_no):
+        barrier.wait()
+        body = _ingest(client, headers, batch_no, spi_hex(0))
+        with lock:
+            results.append(body)
+
+    threads = [
+        threading.Thread(target=fire, args=(holders[0], "PG-RACE-A")),
+        threading.Thread(target=fire, args=(holders[1], "PG-RACE-B")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(item["ledger_rows"] for item in results) == 1
+    rows = client.get("/api/ledger/telemetry", headers=holders[0]).json()["rows"]
+    assert len([row for row in rows if row["common_addr"] == 11]) == 1
+    quarantine = client.get("/api/ledger/quarantine", headers=holders[0]).json()["rows"]
+    assert len([row for row in quarantine if row["reason_code"] == "DUAL_MASTER"]) == 1
+    board = [row for row in client.get("/api/ledger/link-board", headers=holders[0]).json()["rows"] if row["common_addr"] == 11][0]
+    assert board["holder_state"] == "独占"
+
+
 def test_no_isomorphic_pair_and_loader():
     pkg = ROOT / "backend" / "pulsegrid"
     assert not (pkg / "services" / "feed.py").exists()

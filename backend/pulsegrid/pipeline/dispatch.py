@@ -147,10 +147,10 @@ class Dispatcher:
                 verdicts.append(self._bad(index, hx, "BAD", apci.error, ""))
                 continue
             if apci.kind == "U":
-                verdicts.append(self._on_u(index, hx, apci, slots, hinted, focus))
+                verdicts.append(self._on_u(index, hx, apci, slots, hinted, focus, badge))
                 continue
             if apci.kind == "S":
-                verdicts.append(self._on_s(index, hx, apci, slots, hinted, focus))
+                verdicts.append(self._on_s(index, hx, apci, slots, hinted, focus, badge))
                 continue
             verdict, focus_ca = self._on_i(index, hx, apci, slots, badge)
             if focus_ca is not None:
@@ -165,19 +165,25 @@ class Dispatcher:
             return focus
         return 0
 
-    def _on_u(self, index, hx, apci, slots, hinted, focus) -> FrameVerdict:
+    def _on_u(self, index, hx, apci, slots, hinted, focus, badge) -> FrameVerdict:
         common = self._pick_ca(hinted, focus)
         slot = self._slot_for(slots, common)
         if slot is None:
             return self._bad(index, hx, "U", "CA_UNKNOWN", f"公共地址{common}", common_addr=common)
-        slot.note_u(apci.u_name)
+        decision = slot.note_u(apci.u_name, badge)
+        if not decision.ok:
+            return self._bad(index, hx, "U", decision.reason, decision.detail, common_addr=common)
         return FrameVerdict(index, "U", "link", f"{apci.u_label} · {slot.peer_name}", common_addr=common, hex_slice=hx)
 
-    def _on_s(self, index, hx, apci, slots, hinted, focus) -> FrameVerdict:
+    def _on_s(self, index, hx, apci, slots, hinted, focus, badge) -> FrameVerdict:
         common = self._pick_ca(hinted, focus)
         slot = self._slot_for(slots, common)
         if slot is None:
             return self._bad(index, hx, "S", "CA_UNKNOWN", f"公共地址{common}", common_addr=common, nr=apci.nr)
+        if slot.holder and badge and slot.holder != badge:
+            return self._bad(
+                index, hx, "S", "DUAL_MASTER", f"工牌{slot.holder}独占公共地址{common}，{badge}不得确认", common_addr=common, nr=apci.nr
+            )
         slot.note_s(apci.nr or 0)
         return FrameVerdict(
             index, "S", "link", f"监视确认 N(R)={apci.nr} · {slot.peer_name}", common_addr=common, nr=apci.nr, hex_slice=hx

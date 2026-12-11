@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,6 +77,8 @@ CREATE TABLE IF NOT EXISTS link_counters (
     s_frames INTEGER NOT NULL,
     i_frames INTEGER NOT NULL,
     holder_badge TEXT NOT NULL,
+    holder_state TEXT NOT NULL DEFAULT '空闲',
+    denied_badges TEXT NOT NULL DEFAULT '',
     last_seen TEXT NOT NULL,
     window_state TEXT NOT NULL
 );
@@ -101,29 +105,52 @@ def utc_stamp() -> str:
 class SqliteStore:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self._conn: sqlite3.Connection | None = None
+        self._local = threading.local()
+        self._all: list[sqlite3.Connection] = []
+        self._lock = threading.Lock()
 
     def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, check_same_thread=False)
+
+    def _open(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        self._conn = conn
+        conn.execute("PRAGMA journal_mode = WAL")
+        sync_mode = os.environ.get("PULSEGRID_SQLITE_SYNC", "FULL").strip().upper()
+        if sync_mode not in {"FULL", "NORMAL", "OFF"}:
+            sync_mode = "FULL"
+        conn.execute(f"PRAGMA synchronous = {sync_mode}")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        with self._lock:
+            self._all.append(conn)
+        return conn
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            for conn in self._all:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            self._all.clear()
+        self._local = threading.local()
 
     @property
     def conn(self) -> sqlite3.Connection:
-        if self._conn is None:
-            raise RuntimeError("文件库尚未连接")
-        return self._conn
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open()
+            self._local.conn = conn
+        return conn
 
     def ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(link_counters)")}
+        if "holder_state" not in columns:
+            self.conn.execute("ALTER TABLE link_counters ADD COLUMN holder_state TEXT NOT NULL DEFAULT '空闲'")
+        if "denied_badges" not in columns:
+            self.conn.execute("ALTER TABLE link_counters ADD COLUMN denied_badges TEXT NOT NULL DEFAULT ''")
 
     def _count(self, table: str) -> int:
         allowed = {
@@ -188,11 +215,11 @@ class SqliteStore:
                         "s_frames": 0,
                         "i_frames": 0,
                         "holder_badge": "",
+                        "holder_state": "空闲",
                         "last_seen": stamp,
                         "window_state": peer["phase"],
                     }
                 )
-        self.conn.commit()
 
     def duty_by_badge(self, badge: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM duty_ops WHERE badge = ?", (badge,)).fetchone()
@@ -300,8 +327,8 @@ class SqliteStore:
             INSERT INTO link_counters (
                 common_addr, peer_name, expected_ns, unacked, last_nr, phase,
                 k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
-                holder_badge, last_seen, window_state
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                holder_badge, holder_state, denied_badges, last_seen, window_state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(common_addr) DO UPDATE SET
                 peer_name = excluded.peer_name,
                 expected_ns = excluded.expected_ns,
@@ -316,6 +343,8 @@ class SqliteStore:
                 s_frames = excluded.s_frames,
                 i_frames = excluded.i_frames,
                 holder_badge = excluded.holder_badge,
+                holder_state = excluded.holder_state,
+                denied_badges = excluded.denied_badges,
                 last_seen = excluded.last_seen,
                 window_state = excluded.window_state
             """,
@@ -334,6 +363,8 @@ class SqliteStore:
                 row["s_frames"],
                 row["i_frames"],
                 row["holder_badge"],
+                row.get("holder_state") or "空闲",
+                row.get("denied_badges") or "",
                 row["last_seen"],
                 row["window_state"],
             ),
@@ -341,9 +372,13 @@ class SqliteStore:
 
     @contextmanager
     def transaction(self):
+        """独占写事务：先拿排他锁再读，双主站并发时后到者排队，不会各自读到旧快照。"""
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
         try:
             yield
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
+        except BaseException:
+            conn.execute("ROLLBACK")
             raise
+        else:
+            conn.execute("COMMIT")
