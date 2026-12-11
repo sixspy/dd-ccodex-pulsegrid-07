@@ -44,6 +44,9 @@ createApp({
       return telemetry.value.filter((row) => row.bay_code === bay);
     });
     const visibleQuarantine = computed(() => quarantine.value);
+    const totalRejects = computed(() =>
+      links.value.reduce((sum, row) => sum + Number(row.master_rejects || 0), 0)
+    );
     const linkHint = computed(() => {
       const found = selectedBay.value;
       if (!found) return "未选间隔时，启动帧记到链路广播";
@@ -196,7 +199,7 @@ createApp({
     return {
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
       batchNo, hexBody, note, selected, clock, error, busy, signedIn,
-      visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      visibleTelemetry, visibleQuarantine, linkHint, selectedBay, totalRejects,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
     };
   },
@@ -220,6 +223,7 @@ createApp({
         <div class="pills">
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
+          <span class="pill">硬拒 {{ totalRejects }}</span>
           <span class="pill">链路 {{ links.length }}</span>
         </div>
         <button @click="logout">交班</button>
@@ -259,8 +263,8 @@ createApp({
           <div class="decode">
             <div v-if="!frames.length" class="empty">预览或入册后，帧裁决显示在这里。</div>
             <article v-for="frame in frames" :key="frame.index" class="frame">
-              <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'link' ? 'linkish' : 'ok')">
-                #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : '隔离') }}
+              <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'rejected' ? 'bad' : (frame.disposition === 'link' ? 'linkish' : 'ok'))">
+                #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : (frame.disposition === 'rejected' ? '硬拒' : '隔离')) }}
               </div>
               <div>{{ frame.summary }}</div>
               <div class="muted" v-if="frame.type_name">{{ frame.type_name }} · {{ frame.cot_name }} · IOA {{ frame.ioa }}</div>
@@ -304,13 +308,15 @@ createApp({
         <div class="dock-col">
           <h2>链路窗</h2>
           <table>
-            <thead><tr><th>对端</th><th>相位</th><th>待收</th><th>积压</th></tr></thead>
+            <thead><tr><th>对端</th><th>相位</th><th>独占工牌</th><th>待收</th><th>积压</th><th>硬拒</th></tr></thead>
             <tbody>
               <tr v-for="row in links" :key="row.common_addr">
                 <td>{{ row.peer_name }}</td>
                 <td>{{ row.phase }}</td>
+                <td :class="row.holder_badge ? 'ok' : 'muted'">{{ row.holder_badge || '未占' }}</td>
                 <td>{{ row.expected_ns }}</td>
                 <td>{{ row.unacked }}</td>
+                <td :class="row.master_rejects ? 'bad' : ''">{{ row.master_rejects || 0 }}</td>
               </tr>
             </tbody>
           </table>

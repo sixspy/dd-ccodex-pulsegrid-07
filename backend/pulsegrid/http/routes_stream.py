@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from pulsegrid.http.deps import get_principal
+from pulsegrid.pipeline.dispatch import MasterContentionError
 from pulsegrid.pipeline.hexbody import HexSyntax
 from pulsegrid.security.hmac_session import Principal
 
@@ -52,5 +53,7 @@ def ingest(body: IngestBody, request: Request, principal: Principal = Depends(ge
             hex_body=body.hex_body,
             note=body.note,
         )
+    except MasterContentionError as exc:
+        raise HTTPException(status_code=409, detail=f"双主站争用硬拒：{exc}") from exc
     except HexSyntax as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc

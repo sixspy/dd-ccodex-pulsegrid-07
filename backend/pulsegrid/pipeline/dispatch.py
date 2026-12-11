@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from pulsegrid.asdu.cot_book import cot_fits
 from pulsegrid.asdu.decode import AsduView, decode_asdu
 from pulsegrid.asdu.measurand import ENGINEERING_TYPES
@@ -30,26 +32,39 @@ def _blend_limit(point: Point, type_id: int, numeric: float | None, quality: str
     return f"{quality}、{extra}"
 
 
+class MasterContentionError(Exception):
+    """占座第二道防线失败：文件库里公共地址已被别的主站落牌。"""
+
+    def __init__(self, common_addr: int, holder: str):
+        super().__init__(f"公共地址{common_addr}已被工牌{holder}独占")
+        self.common_addr = common_addr
+        self.holder = holder
+
+
 class Dispatcher:
     def __init__(self, store: SqliteStore, yard: YardBook, catalog: TypeCatalog):
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        # 单进程内把整批入箱串行化，杜绝两路请求在内存槽位上交错双写。
+        self._gate = threading.RLock()
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
-        slices = self._slices(hex_body)
-        slots = self._load_slots()
-        verdicts = self._walk(slices, slots, badge, note)
+        with self._gate:
+            slices = self._slices(hex_body)
+            slots = self._load_slots()
+            verdicts = self._walk(slices, slots, badge, note)
         return {"frames": [item.to_dict() for item in verdicts]}
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
-        slices = self._slices(hex_body)
-        with self.store.transaction():
+        with self._gate, self.store.transaction():
+            slices = self._slices(hex_body)
             slots = self._load_slots()
-            verdicts = self._walk(slices, slots, badge, note)
+            verdicts = self._walk(slices, slots, badge, note, persist=True)
             inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
             ledger_rows = 0
             quarantine_rows = 0
+            rejected_rows = 0
             for item in verdicts:
                 if item.disposition == "ledger":
                     for obj in item.objects:
@@ -88,6 +103,9 @@ class Dispatcher:
                         }
                     )
                     quarantine_rows += 1
+                elif item.disposition == "rejected":
+                    # 甲路径硬拒：当场回绝，既不进遥测册也不进隔离草稿。
+                    rejected_rows += 1
             for slot in slots.values():
                 if slot.dirty:
                     self.store.save_link(slot.to_row())
@@ -97,6 +115,7 @@ class Dispatcher:
             "frame_count": len(verdicts),
             "ledger_rows": ledger_rows,
             "quarantine_rows": quarantine_rows,
+            "rejected_rows": rejected_rows,
             "frames": [item.to_dict() for item in verdicts],
         }
 
@@ -129,7 +148,7 @@ class Dispatcher:
                 )
         return slots[common_addr]
 
-    def _walk(self, slices, slots, badge: str, note: str) -> list[FrameVerdict]:
+    def _walk(self, slices, slots, badge: str, note: str, persist: bool = False) -> list[FrameVerdict]:
         hinted = ca_hint(note)
         focus: int | None = None
         verdicts: list[FrameVerdict] = []
@@ -152,7 +171,7 @@ class Dispatcher:
             if apci.kind == "S":
                 verdicts.append(self._on_s(index, hx, apci, slots, hinted, focus))
                 continue
-            verdict, focus_ca = self._on_i(index, hx, apci, slots, badge)
+            verdict, focus_ca = self._on_i(index, hx, apci, slots, badge, persist)
             if focus_ca is not None:
                 focus = focus_ca
             verdicts.append(verdict)
@@ -183,7 +202,7 @@ class Dispatcher:
             index, "S", "link", f"监视确认 N(R)={apci.nr} · {slot.peer_name}", common_addr=common, nr=apci.nr, hex_slice=hx
         )
 
-    def _on_i(self, index, hx, apci, slots, badge) -> tuple[FrameVerdict, int | None]:
+    def _on_i(self, index, hx, apci, slots, badge, persist: bool) -> tuple[FrameVerdict, int | None]:
         if not apci.asdu:
             return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr), None
         view = decode_asdu(apci.asdu, self.catalog)
@@ -203,10 +222,21 @@ class Dispatcher:
         if slot is None:
             return self._from_view(index, hx, view, "quarantine", "CA_UNKNOWN", "", apci.ns, apci.nr), None
         decision = slot.accept_i(apci.ns or 0, apci.nr or 0, badge)
+        if not decision.ok and decision.reason == "MASTER_LOCKED":
+            # 甲路径：争用主站当场硬拒，不入隔离草稿、不动遥测册。
+            verdict = self._from_view(index, hx, view, "rejected", decision.reason, decision.detail, apci.ns, apci.nr)
+            verdict.objects = []
+            return verdict, view.common_addr
         if not decision.ok:
             verdict = self._from_view(index, hx, view, "quarantine", decision.reason, decision.detail, apci.ns, apci.nr)
             verdict.objects = []
             return verdict, view.common_addr
+        # 首达主站：内存槽位已挂名，再用条件 UPDATE 把独占落库，防多进程交错。
+        if persist and badge and not slot.master_claimed:
+            if not self.store.claim_master(view.common_addr, badge):
+                holder = self.store.link_holder(view.common_addr) or "另一主站"
+                raise MasterContentionError(view.common_addr, holder)
+            slot.master_claimed = True
         if view.formal == 0:
             slot.u_testfr += 1
             summary = "、".join(obj["value_text"] for obj in shaped) or view.type_name

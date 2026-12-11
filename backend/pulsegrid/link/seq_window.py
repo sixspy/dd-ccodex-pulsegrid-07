@@ -80,15 +80,22 @@ class PeerSlot:
     i_frames: int = 0
     holder: str = ""
     last_seen: str = ""
+    master_rejects: int = 0
     dirty: bool = False
+    # 本进程内是否已把占牌落到文件库；持久行 holder_badge 非空时视为已落。
+    master_claimed: bool = False
 
     def _touch(self) -> None:
         self.last_seen = _stamp()
         self.dirty = True
 
     def accept_i(self, ns: int, nr: int, badge: str) -> WindowDecision:
-        if self.holder and badge and self.holder != badge and self.window.unacked > 0:
-            return WindowDecision(False, "DUAL_MASTER", f"工牌{self.holder}仍占着未确认窗口")
+        # 甲路径·先到先占：公共地址被首达主站独占后，异牌帧不受积压窗口影响，
+        # 一律当场硬拒（MASTER_LOCKED），不入遥测册也不进隔离草稿。
+        if badge and self.holder and self.holder != badge:
+            self.master_rejects += 1
+            self._touch()
+            return WindowDecision(False, "MASTER_LOCKED", f"公共地址{self.common_addr}已由工牌{self.holder}独占")
         decision = self.window.observe_i(ns, nr)
         if not decision.ok:
             return decision
@@ -132,6 +139,7 @@ class PeerSlot:
             "s_frames": self.s_frames,
             "i_frames": self.i_frames,
             "holder_badge": self.holder,
+            "master_rejects": self.master_rejects,
             "last_seen": self.last_seen,
             "window_state": snap["phase"],
         }
@@ -156,7 +164,9 @@ class PeerSlot:
             s_frames=int(row["s_frames"]),
             i_frames=int(row["i_frames"]),
             holder=str(row["holder_badge"] or ""),
+            master_rejects=int(row.get("master_rejects") or 0),
             last_seen=str(row["last_seen"] or ""),
+            master_claimed=bool(str(row["holder_badge"] or "")),
         )
 
     @classmethod

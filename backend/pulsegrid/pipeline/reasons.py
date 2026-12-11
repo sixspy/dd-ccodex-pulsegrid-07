@@ -24,6 +24,7 @@ TEXT = {
     "SEQ_DUP": "发送序列号重复",
     "BACKLOG": "未确认I帧超过窗口k",
     "DUAL_MASTER": "另一工牌仍占用未确认窗口",
+    "MASTER_LOCKED": "公共地址已被首达主站独占，争用帧当场硬拒",
     "LINK_STOPPED": "链路停传期间收到I帧",
 }
 
